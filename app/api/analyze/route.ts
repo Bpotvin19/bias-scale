@@ -38,6 +38,9 @@ export async function POST(request:Request) {
   const localHost = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host ?? "");
   // Locally (Ollama), only this machine may call the API. Hosted (Claude API key set), only
   // same-origin browser requests are accepted, so other sites can't spend the key.
+  if (host && !localHost && !usesClaude()) {
+    return reply({code:"config",message:"This hosted copy has no ANTHROPIC_API_KEY. Add it in the site’s environment variables and redeploy."},503);
+  }
   const sameOrigin = origin ? origin===`http://${host}` || origin===`https://${host}` : localHost;
   if (!host || (!localHost && !usesClaude()) || !sameOrigin ||
       request.headers.get("sec-fetch-site")==="cross-site" ||
