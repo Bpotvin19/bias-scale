@@ -1,5 +1,5 @@
 "use client";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { directions, type Article, type Lens, type Result } from "../lib/contracts.ts";
 
 type Failure = {code?:string;message:string;model?:string;article?:Article};
@@ -108,8 +108,23 @@ function Results({result}:{result:Result}) {
 }
 
 export default function Home() {
-  const [lens,setLens]=useState<Lens>("Canada");
-  const [url,setUrl]=useState("");
+  const [lensValue,setLens]=useState<Lens>("Canada");
+  const [urlValue,setUrl]=useState("");
+  // Links such as /?url=https://…&lens=U.S. (used by benterminal.netlify.app) prefill and start an analysis.
+  const linkedRun=useRef(false);
+  useEffect(()=>{
+    if (linkedRun.current) return;
+    linkedRun.current=true;
+    const params=new URLSearchParams(window.location.search);
+    const linked=params.get("url")?.trim().slice(0,2048);
+    const linkedLens:Lens=params.get("lens")?.toLowerCase().startsWith("u")?"U.S.":"Canada";
+    if (!linked) return;
+    setUrl(linked);
+    setLens(linkedLens);
+    window.history.replaceState(null,"",window.location.pathname);
+    void submit(null,"url",{url:linked,lens:linkedLens});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[]);
   const [text,setText]=useState("");
   const [headline,setHeadline]=useState("");
   const [prior,setPrior]=useState("");
@@ -118,9 +133,11 @@ export default function Home() {
   const [failure,setFailure]=useState<Failure>();
   const [result,setResult]=useState<Result>();
 
-  async function submit(event:FormEvent<HTMLFormElement>, source:"url"|"text") {
-    event.preventDefault();
+  async function submit(event:FormEvent<HTMLFormElement>|null, source:"url"|"text", linked?:{url:string;lens:Lens}) {
+    event?.preventDefault();
     if (busy) return;
+    const url = linked?.url ?? urlValue;
+    const lens = linked?.lens ?? lensValue;
     const priorUrls=prior.split("\n").map(line=>line.trim()).filter(Boolean);
     if (source==="url" && (priorUrls.length>3 || priorUrls.some(link=>link.length>2048))) {
       setFailure({message:"Enter up to three earlier article URLs, one per line."});
@@ -168,12 +185,12 @@ export default function Home() {
             <label htmlFor="article-url">Article URL</label>
             <div className="lens" role="radiogroup" aria-label="Political lens">
               {(["Canada","U.S."] as const).map(option=><label key={option}>
-                <input type="radio" name="lens" value={option} checked={lens===option} onChange={()=>setLens(option)}/><span>{option}</span>
+                <input type="radio" name="lens" value={option} checked={lensValue===option} onChange={()=>setLens(option)}/><span>{option}</span>
               </label>)}
             </div>
           </div>
           <div className="entry">
-            <input id="article-url" type="text" inputMode="url" autoComplete="off" spellCheck={false} required placeholder="https://publication.com/article" maxLength={2048} value={url} onChange={event=>{
+            <input id="article-url" type="text" inputMode="url" autoComplete="off" spellCheck={false} required placeholder="https://publication.com/article" maxLength={2048} value={urlValue} onChange={event=>{
               setUrl(event.target.value);
               if(failure?.code==="article") setFailure(undefined);
             }}/>
