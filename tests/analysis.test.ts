@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { POST } from "../app/api/analyze/route.ts";
 import { extractArticle, isPublicAddress, pastedArticle, publicUrl } from "../lib/article.ts";
-import { analyzeArticle, validateAssessment } from "../lib/analysis.ts";
+import { analyzeArticle, defaultModel, validateAssessment } from "../lib/analysis.ts";
+import { locate } from "../lib/match.ts";
 import { reviewAuthor, writingPattern } from "../lib/author.ts";
 import type { Assessment } from "../lib/contracts.ts";
 
@@ -17,6 +18,7 @@ const response:Assessment = {
   explanation:{assessment:"The story discusses transit planning.",reason:"A partisan quote appears in an otherwise procedural account."},
   excerpts:[{quote:"Only our party takes the taxpayer seriously",source:"narration",speaker:"Journalist",signal:"The speaker claims exclusive fiscal credibility.",supports:"right",influence:"high"}],
   claims:[],
+  viewpoints:{left:"A left commentator would stress service gaps for transit riders.",right:"A right commentator would stress cost control and the tax burden."},
 };
 const call = (body:unknown,origin="http://localhost:3002") => POST(new Request("http://localhost:3002/api/analyze",{
   method:"POST",headers:{host:"localhost:3002",origin,"content-type":"application/json"},body:JSON.stringify(body),
@@ -132,7 +134,7 @@ test("author context uses cited public roles and writing patterns require multip
 });
 
 test("Ollama protocol fixture preserves insufficient evidence and sends article as untrusted data",async t=>{
-  const model="qwen2.5:3b";
+  const model=defaultModel;
   t.mock.method(globalThis,"fetch",async (url:string,init?:RequestInit)=>{
     if(url.endsWith("/api/tags")) return Response.json({models:[{model,digest:"a".repeat(64),size:100}]});
     assert.match(url,/^http:\/\/127\.0\.0\.1:\d+\/api\/chat$/);
@@ -157,7 +159,7 @@ test("offline and missing-model errors are actionable through the API",async t=>
   const result=await missing.json();
   assert.equal(result.code,"missing");
   assert.match(result.message,/Pull it in Ollama/);
-  assert.equal(result.model,"qwen2.5:3b");
+  assert.equal(result.model,defaultModel);
 });
 
 test("a qualifying headline still gets a clearly scoped rating while Ollama is offline", async t=>{
@@ -168,4 +170,64 @@ test("a qualifying headline still gets a clearly scoped rating while Ollama is o
   assert.equal(assessment.verdict,"Lean right");
   assert.equal(assessment.scope,"Headline only");
   assert.match(assessment.explanation.assessment,/did not complete/);
+});
+
+test("excerpt matching tolerates the ways local models mangle quotes, and returns verbatim source text",()=>{
+  const body="The premier’s “bold” plan — critics call it reckless — would gut   public transit funding.";
+  assert.equal(locate(body,'The premier\'s "bold" plan - critics call it reckless'),"The premier’s “bold” plan — critics call it reckless");
+  assert.equal(locate(body,"\"would gut public transit funding.\""),"would gut   public transit funding.");
+  assert.equal(locate(body,"THE PREMIER’S “BOLD” PLAN"),"The premier’s “bold” plan");
+  assert.equal(locate(body,"critics call it ... would gut public transit funding"),"would gut   public transit funding");
+  assert.equal(locate(body,"The premier’s modest plan"),null);
+  const text=pastedArticle([body,articleText].join("\n\n"),"Council releases transit plan");
+  const output=validateAssessment({...response,verdict:"Lean left",excerpts:[{...response.excerpts[0],
+    quote:"would gut public transit funding",supports:"left",influence:"medium",signal:"Gut is a loaded verb that frames the cuts as destructive."}]},text);
+  assert.equal(output.excerpts[0].quote,"would gut public transit funding");
+  assert.equal(output.verdict,"Lean left");
+  assert.ok(typeof output.score==="number" && output.score<0);
+});
+
+test("score runs from -100 to +100, and a minor counter-signal no longer forces Mixed",()=>{
+  const paragraphs=articleText.split("\n\n");
+  const one={...response.excerpts[0],quote:"The plan would add service during the evening",supports:"right" as const,influence:"high" as const,signal:"Frames the plan in terms of service additions."};
+  const two={...one,quote:"Administrative staff will prepare a summary of submissions"};
+  const faint={...one,quote:"The documents were released on the municipal website",supports:"left" as const,influence:"low" as const};
+  assert.ok(paragraphs[0].includes(one.quote) && paragraphs[2].includes(two.quote));
+  const strong=validateAssessment({...response,verdict:"Right",excerpts:[one,two]},article);
+  assert.equal(strong.verdict,"Right");
+  assert.equal(strong.score,100);
+  const tilted=validateAssessment({...response,verdict:"Right",excerpts:[one,two,faint]},article);
+  assert.equal(tilted.verdict,"Right");
+  assert.equal(tilted.confidence,"Moderate");
+  assert.equal(tilted.score,71);
+  const split=validateAssessment({...response,excerpts:[one,{...two,supports:"left"}]},article);
+  assert.equal(split.verdict,"Mixed");
+  assert.equal(split.score,0);
+  assert.equal(validateAssessment({...response,excerpts:[]},article).score,null);
+});
+
+test("opposing viewpoints are kept when grounded and dropped when they invent figures",()=>{
+  const output=validateAssessment(response,article);
+  assert.match(output.viewpoints?.right ?? "",/cost control/);
+  const invented=validateAssessment({...response,viewpoints:{left:"Ridership grew 47% last year.",right:"Fine."}},article);
+  assert.equal(invented.viewpoints?.left,null);
+  const {viewpoints:_,...withoutViewpoints}=response;
+  assert.equal(validateAssessment(withoutViewpoints,article).viewpoints,undefined);
+});
+
+test("long articles are truncated at a paragraph instead of rejected; metered flags with full text still extract",()=>{
+  const long=Array.from({length:200},(_,i)=>`Paragraph ${i} `+articleText.split("\n\n")[0]).join("\n\n");
+  const result=pastedArticle(long);
+  assert.equal(result.truncated,true);
+  assert.ok(result.body.length<=24_000 && result.body.endsWith("routes."));
+  const html=`<article><h1>Long read</h1>${long.split("\n\n").slice(0,12).map(p=>`<p>${p}</p>`).join("")}</article>
+    <script type="application/ld+json">{"@type":"NewsArticle","headline":"Long read","isAccessibleForFree":false}</script>`;
+  assert.ok(extractArticle(html,"https://example.com/long").body.length>2000);
+});
+
+test("indirect speech is treated as attributed, not as the journalist's voice",()=>{
+  const text=pastedArticle(["Critics in Ottawa said families already struggling can’t afford another hike, and the opposition promised to scrap the levy.",articleText].join("\n\n"));
+  const output=validateAssessment({...response,excerpts:[{...response.excerpts[0],quote:"families already struggling can't afford another hike"}]},text);
+  assert.equal(output.excerpts[0].source,"attributed");
+  assert.equal(output.verdict,"Insufficient evidence");
 });

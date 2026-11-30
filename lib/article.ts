@@ -63,7 +63,9 @@ function open(url: URL, destination: {address:string;family:number}, signal: Abo
     const outgoing = request(url,{
       signal,agent:false,family:destination.family,
       lookup:(_host,_options,callback) => callback(null,destination.address,destination.family),
-      headers:{accept:"text/html, application/xhtml+xml","accept-encoding":"identity","user-agent":"BiasScale/1.0 (local article reader)"},
+      headers:{accept:"text/html,application/xhtml+xml;q=0.9,*/*;q=0.8","accept-encoding":"identity","accept-language":"en-CA,en;q=0.9",
+        // Many publishers return 403 to unfamiliar bot user agents, so present as a regular browser.
+        "user-agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"},
       maxHeaderSize:16_384,
     },resolve);
     outgoing.once("error",reject);
@@ -128,10 +130,12 @@ function hasEnoughText(body: string) {
   return body.length >= 350 && body.split(/\s+/).length >= 65;
 }
 
+/** Long articles are cut at a paragraph boundary instead of being rejected. */
 function requireBody(body: string, shortMessage: string) {
-  if (body.length > maxArticle) throw new ArticleError("This article is too long for one local analysis.");
   if (!hasEnoughText(body)) throw new ArticleError(shortMessage);
-  return body;
+  if (body.length <= maxArticle) return {body,truncated:false};
+  const cut = body.lastIndexOf("\n\n",maxArticle);
+  return {body:body.slice(0,cut > maxArticle*0.6 ? cut : maxArticle).trim(),truncated:true};
 }
 
 const pageFurniture = 'nav, aside, footer, form, [hidden], [aria-hidden="true"], [role="navigation"], [role="complementary"], .comments, #comments, .related, .recommended, .advertisement, .ad-container';
@@ -202,9 +206,9 @@ export function extractArticle(html: Buffer | string, url: string): Article {
     const structuredDate = typeof structuredArticle?.datePublished==="string" ? structuredArticle.datePublished : undefined;
     const free = meta('meta[itemprop="isAccessibleForFree"], meta[property="isAccessibleForFree"]') ?? "";
     const tier = meta('meta[property="article:content_tier"]') ?? "";
-    if (paywall || /^(false|0)$/i.test(free) || /^(false|0|metered|locked|paid|premium)$/i.test(tier)) {
-      throw new ArticleError("The publisher marks this article as paywalled.");
-    }
+    // Metered publishers often mark articles as not free while still serving the full text.
+    // Only refuse when the page is flagged AND the extracted body turns out to be short.
+    const flaggedPaid = paywall || /^(false|0)$/i.test(free) || /^(false|0|metered|locked|paid|premium)$/i.test(tier);
     document.querySelectorAll(`script, style, template, noscript, ${pageFurniture}`)
       .forEach(node => node.remove());
     const date = structuredDate ?? meta('meta[property="article:published_time"]') ?? document.querySelector('article time[datetime]')?.getAttribute("datetime");
@@ -214,9 +218,10 @@ export function extractArticle(html: Buffer | string, url: string): Article {
     const articles = document.querySelectorAll("article");
     const singleArticle = articles.length === 1 && articles[0].querySelectorAll("p").length >= 2 ?
       articleText(articles[0]) : "";
-    const parsed = new Readability(document,{
-      maxElemsToParse:30_000,serializer:node => articleText(node as Element),
-    }).parse();
+    let parsed: ReturnType<Readability<string>["parse"]> = null;
+    try {
+      parsed = new Readability(document,{serializer:node => articleText(node as Element)}).parse();
+    } catch { /* Very large or unusual pages: fall back to the other body sources below. */ }
     const readerBody = parsed?.content?.trim() ?? "";
     if (/^(?:access denied|just a moment|verify you are human|security check)\b/i.test(heading ?? parsed?.title ?? "") ||
         (readerBody.length < 1400 && /subscribe to (?:continue|read)|sign in to (?:continue|read)|enable javascript to continue|verify (?:that )?you are human/i.test(`${readerBody}\n${visibleText}`))) {
@@ -226,17 +231,19 @@ export function extractArticle(html: Buffer | string, url: string): Article {
     const body = hasEnoughText(readerBody) ? readerBody :
       (taggedBodies.length === 1 ? taggedBodies[0] : "") || clean(structuredBody) ||
       (hasEnoughText(singleArticle) ? singleArticle : "");
+    if (flaggedPaid && body.length < 2000) throw new ArticleError("The publisher marks this article as paywalled.");
+    const checked = requireBody(body,"This link didn’t provide enough article text to analyze. Check that it points directly to the full article.");
     return {
       headline:clean(heading || structuredTitle || parsed?.title || "").slice(0,500) || null,
       publisher:clean(names(structuredArticle?.publisher) || parsed?.siteName || new URL(url).hostname).slice(0,300),
       byline:clean(names(structuredArticle?.author) || parsed?.byline || meta('meta[name="author"]') || "").slice(0,300) || null,
       date:date && !Number.isNaN(Date.parse(date)) ? date.slice(0,100) : null,
-      body:requireBody(body,"This link didn’t provide enough article text to analyze. Check that it points directly to the full article."),
+      body:checked.body,truncated:checked.truncated,
     };
   } finally { dom.window.close(); }
 }
 
 export function pastedArticle(text: string, headline?: string): Article {
-  const body = requireBody(clean(text),"Add more of the article text to analyze it.");
-  return {headline:headline ? clean(headline) : null,publisher:null,byline:null,date:null,body};
+  const {body,truncated} = requireBody(clean(text),"Add more of the article text to analyze it.");
+  return {headline:headline ? clean(headline) : null,publisher:null,byline:null,date:null,body,truncated};
 }

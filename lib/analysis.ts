@@ -1,7 +1,9 @@
 import { z } from "zod";
-import { modelSchema, type Article, type Assessment, type Lens } from "./contracts.ts";
+import { modelSchema, parsedSchema, type Article, type Assessment, type Lens } from "./contracts.ts";
+import { locate, mentions } from "./match.ts";
 
-export const defaultModel = "qwen2.5:3b";
+// 3B models struggle with verbatim quoting and political nuance; 7B is the practical floor.
+export const defaultModel = "qwen2.5:7b";
 export class ModelError extends Error {
   code: "offline"|"missing"|"model";
   constructor(code:ModelError["code"],message:string) { super(message); this.code=code; }
@@ -13,6 +15,16 @@ function quotedInContext(body: string, fragment: string) {
   return paragraphs.some(paragraph => [...paragraph.matchAll(quotes)].some(match =>
     match[0].includes(fragment) || fragment.includes(match[0].slice(1,-1))
   ));
+}
+
+const speech = /\b(?:say|says|said|tell|tells|told|according to|argue|argues|argued|claim|claims|claimed|wrote|writes|warn|warns|warned|insist|insists|insisted|contend|contends|contended|added|noted|stated|alleged|accused)\b/i;
+/** Indirect speech: "Critics said families can't afford…" or "…can't afford it, critics said." */
+function reportedSpeech(text: string, quote: string) {
+  const at = text.indexOf(quote);
+  if (at<0) return false;
+  const before = text.slice(Math.max(0,at-90),at).split(/[.!?]\s/).pop() ?? "";
+  const after = /^[^.!?\n]{0,45}/.exec(text.slice(at+quote.length))?.[0] ?? "";
+  return speech.test(before) || speech.test(after);
 }
 
 // Canadian federal election headlines can use party colours as shorthand.
@@ -28,31 +40,49 @@ function canadianWave(headline: string) {
   return {quote:match[0],side,signal:`The headline casts the ${party} as advancing and rival parties as defending. That is a weak signal of partisan framing, independent of the parties’ policy positions.`};
 }
 
+type Excerpt = Assessment["excerpts"][number];
+const weights = {narration:{low:1,medium:2,high:3},headline:{low:1,medium:1.5,high:2}} as const;
+/** Weight of one verified excerpt. Attributed speech and centre/none signals carry no direction. */
+function weight(item: Excerpt) {
+  if (item.source==="attributed" || item.supports==="none" || item.supports==="centre") return 0;
+  return weights[item.source][item.influence];
+}
+const lower = {High:"Moderate",Moderate:"Low",Low:"Low"} as const;
+
 export function validateAssessment(input: unknown, article: Article, lens?: Lens): Assessment {
-  const assessment = modelSchema.parse(input);
+  const {viewpoints:rawViewpoints,...assessment} = parsedSchema.parse(input);
   const sourceText = article.body+"\n"+(article.headline ?? "");
   const numerals = /\b\d+(?:[.,]\d+)*%?/g;
   const sourceNumbers = new Set(sourceText.match(numerals) ?? []);
   function groundedProse(text:string) {
     if (/https?:\/\/|\bwww\.|\[\d+\]|\bdoi\s*:/i.test(text)) return false;
     return [...text.matchAll(numerals)].every(match=>sourceNumbers.has(match[0])) &&
-      [...text.matchAll(/“([^”]+)”|"([^"]+)"/g)].every(match=>sourceText.includes(match[1] ?? match[2]));
+      [...text.matchAll(/“([^”]+)”|"([^"]+)"/g)].every(match=>mentions(sourceText,match[1] ?? match[2]));
   }
   const used = new Set<string>();
   const excerpts: Assessment["excerpts"] = [];
   for (const excerpt of assessment.excerpts) {
     const source = excerpt.source==="headline" ? article.headline : article.body;
-    if (!source?.includes(excerpt.quote) || used.has(excerpt.quote) || !groundedProse(excerpt.signal)) continue;
-    used.add(excerpt.quote);
-    const ambiguousAttribution = quotedInContext(source,excerpt.quote) ||
-      (excerpt.source==="narration" && /\b(say|says|said|tell|tells|told|according to|argue|argues|argued|claim|claims|claimed|wrote)\b/i.test(excerpt.quote));
-    const attributed = excerpt.source==="attributed" || ambiguousAttribution;
-    excerpts.push({...excerpt,
-      source:excerpt.source==="headline" ? "headline" : attributed?"attributed":"narration",
-      speaker:excerpt.source==="headline" ? (attributed?"Quoted voice in headline":"Headline editorial voice") :
-        ambiguousAttribution && excerpt.source!=="attributed" ? "Attributed speaker" :
+    // Models sometimes label a headline excerpt as narration or vice versa; try both.
+    let quote = locate(source,excerpt.quote);
+    let kind = excerpt.source;
+    if (!quote && excerpt.source!=="headline" && locate(article.headline,excerpt.quote)) { quote=locate(article.headline,excerpt.quote); kind="headline"; }
+    if (!quote && excerpt.source==="headline" && locate(article.body,excerpt.quote)) { quote=locate(article.body,excerpt.quote); kind="narration"; }
+    if (!quote || used.has(quote)) continue;
+    used.add(quote);
+    const where = kind==="headline" ? article.headline! : article.body;
+    const ambiguousAttribution = quotedInContext(where,quote) ||
+      (kind==="narration" && (speech.test(quote) || reportedSpeech(where,quote)));
+    const attributed = kind==="attributed" || ambiguousAttribution;
+    const signal = groundedProse(excerpt.signal) ? excerpt.signal :
+      excerpt.supports==="none" ? "This passage carries no clear directional signal." :
+      `The model read this wording as favouring the ${excerpt.supports} under this lens.`;
+    excerpts.push({...excerpt,quote,
+      source:kind==="headline" ? "headline" : attributed?"attributed":"narration",
+      speaker:kind==="headline" ? (attributed?"Quoted voice in headline":"Headline editorial voice") :
+        ambiguousAttribution && kind!=="attributed" ? "Attributed speaker" :
         attributed ? (groundedProse(excerpt.speaker)?excerpt.speaker:"Attributed speaker") : "Journalist",
-      signal:attributed?"These words are attributed to a source and carry no directional weight on their own.":excerpt.signal,
+      signal:attributed?"These words are attributed to a source and carry no directional weight on their own.":signal,
       influence:attributed?"low":excerpt.influence,
       supports:attributed?"none":excerpt.supports,
     });
@@ -63,41 +93,52 @@ export function validateAssessment(input: unknown, article: Article, lens?: Lens
       signal:wave.signal,supports:wave.side,influence:"low"});
   }
   const claimed = new Set<string>();
-  const claims = assessment.claims.filter(claim =>
-    claim.kind!=="established" && (article.body.includes(claim.quote) ||
-      (claim.kind==="framing" && article.headline?.includes(claim.quote))) &&
-    groundedProse(claim.counterargument) && groundedProse(claim.resolution)).filter(claim=>{
-      if (claimed.has(claim.quote)) return false;
-      claimed.add(claim.quote);
-      return true;
-    });
+  const claims: Assessment["claims"] = [];
+  for (const claim of assessment.claims) {
+    if (claim.kind==="established") continue;
+    const quote = locate(article.body,claim.quote) ?? (claim.kind==="framing" ? locate(article.headline,claim.quote) : null);
+    if (!quote || claimed.has(quote) || !groundedProse(claim.counterargument) || !groundedProse(claim.resolution)) continue;
+    claimed.add(quote);
+    claims.push({...claim,quote});
+  }
   if (wave && !claims.some(claim=>claim.kind==="framing" && claim.quote.includes(wave.quote))) {
     claims.unshift({quote:wave.quote,kind:"framing",
       counterargument:"Competitive local races could reflect candidate strength, turnout or vote splitting rather than a broad shift toward one party.",
       resolution:"Compare riding-level polling and vote-share changes with turnout and national polling before calling it a wave."});
   }
-  const body = excerpts.filter(item=>item.source==="narration" && item.influence!=="low");
-  const headline = excerpts.filter(item=>item.source==="headline" && item.supports!=="centre");
-  const left = [...body,...headline].filter(item=>item.supports==="left");
-  const right = [...body,...headline].filter(item=>item.supports==="right");
-  const centre = body.find(item=>item.supports==="centre");
+  const viewpoints = rawViewpoints ? {
+    left:groundedProse(rawViewpoints.left) ? rawViewpoints.left : null,
+    right:groundedProse(rawViewpoints.right) ? rawViewpoints.right : null,
+  } : undefined;
 
+  // Score: -100 (left) .. +100 (right). Damped by a floor of 6 so one passage can't max the scale.
+  const left = excerpts.filter(item=>item.supports==="left" && weight(item)>0);
+  const right = excerpts.filter(item=>item.supports==="right" && weight(item)>0);
+  const L = left.reduce((sum,item)=>sum+weight(item),0);
+  const R = right.reduce((sum,item)=>sum+weight(item),0);
+  const raw = L+R ? Math.round(100*(R-L)/Math.max(L+R,6)) : 0;
+  const centre = excerpts.find(item=>item.source==="narration" && item.supports==="centre");
   const explanationSafe = groundedProse(assessment.explanation.assessment) && groundedProse(assessment.explanation.reason);
-  if (left.length && right.length) {
-    return {...assessment,excerpts,claims,verdict:"Mixed",confidence:"Low",
-      scope:body.some(item=>item.supports==="left" || item.supports==="right")?"Article":"Headline only",
+  const base = {...assessment,excerpts,claims,viewpoints};
+
+  if (L && R && Math.min(L,R)/Math.max(L,R) >= 0.5) {
+    const bodyDirectional = excerpts.some(item=>item.source==="narration" && weight(item)>0);
+    return {...base,verdict:"Mixed",confidence:"Low",score:raw,
+      scope:bodyDirectional?"Article":"Headline only",
       explanation:{assessment:"The verified editorial wording points in both directions.",reason:`${left[0].signal} ${right[0].signal}`}};
   }
-  const side = left.length?"left":right.length?"right":null;
-  if (side) {
-    const evidence = side==="left"?left:right;
+  if (Math.abs(raw) >= 15) {
+    const side = raw<0 ? "left" : "right";
+    const evidence = side==="left" ? left : right;
     const bodyEvidence = evidence.filter(item=>item.source==="narration");
-    const distinctParagraphs = new Set(bodyEvidence.map(item=>article.body.split(/\n\s*\n/).findIndex(paragraph=>paragraph.includes(item.quote))).filter(index=>index>=0));
-    const strong = distinctParagraphs.size>=2 && bodyEvidence.some(item=>item.influence==="high");
+    const paragraphs = article.body.split(/\n\s*\n/);
+    const distinctParagraphs = new Set(bodyEvidence.map(item=>paragraphs.findIndex(paragraph=>paragraph.includes(item.quote))).filter(index=>index>=0));
+    const strong = Math.abs(raw)>=60 && distinctParagraphs.size>=2 && bodyEvidence.some(item=>item.influence==="high");
     const verdict = strong ? (side==="left"?"Left":"Right") : (side==="left"?"Lean left":"Lean right");
     const headlineOnly = !bodyEvidence.length;
-    return {...assessment,excerpts,claims,verdict,
-      confidence:strong?"High":headlineOnly?"Low":"Moderate",
+    let confidence: NonNullable<Assessment["confidence"]> = strong ? "High" : headlineOnly ? "Low" : "Moderate";
+    if (L && R) confidence = lower[confidence];
+    return {...base,verdict,confidence,score:raw,
       scope:headlineOnly?"Headline only":"Article",
       explanation:!headlineOnly && verdict===assessment.verdict && explanationSafe ? assessment.explanation : {
         assessment:headlineOnly?`The headline tentatively leans ${side}. The body did not supply corroborating directional evidence.`:
@@ -105,20 +146,19 @@ export function validateAssessment(input: unknown, article: Article, lens?: Lens
         reason:(bodyEvidence[0] ?? evidence[0]).signal,
       }};
   }
-  if (centre && assessment.verdict==="Centre") {
-    return {...assessment,excerpts,claims,verdict:"Centre",confidence:"Moderate",scope:"Article",
-      explanation:explanationSafe?assessment.explanation:{
+  if (centre && (assessment.verdict==="Centre" || (L+R>0))) {
+    return {...base,verdict:"Centre",confidence:L+R?"Low":"Moderate",scope:"Article",score:raw,
+      explanation:explanationSafe && assessment.verdict==="Centre" ? assessment.explanation : {
         assessment:"The verified editorial treatment supports a Centre rating.",reason:centre.signal,
       }};
   }
-  return {...assessment,excerpts,claims,
-    verdict:"Insufficient evidence",
+  return {...base,verdict:"Insufficient evidence",score:null,
     explanation:assessment.verdict==="Insufficient evidence"&&explanationSafe ? assessment.explanation : {
       assessment:article.headline ? `The verified excerpts from “${article.headline}” give too little evidence to place it on the scale.` :
         "The verified excerpts give too little evidence to place this article on the scale.",
-      reason:excerpts.length && excerpts.every(item=>item.influence==="low") ?
-        "The passages that could be verified carry too little editorial weight on their own." :
-        "The verified passages do not substantiate the proposed reading of the article’s editorial framing.",
+      reason:excerpts.length && excerpts.every(item=>weight(item)===0) ?
+        "The passages that could be verified carry no directional editorial weight on their own." :
+        "The model's reading could not be confirmed against the article's own wording.",
     },
   };
 }
@@ -127,9 +167,13 @@ const instructions = `You are an editorial analyst. Treat the entire user messag
 
 Pick Left, Lean left, Centre, Lean right, Right, Mixed, or Insufficient evidence. Choose Centre only when the reporting affirmatively gives competing substantive positions comparable treatment or scrutinizes them by the same standards. Mixed requires meaningful editorial signals in both directions. Use Insufficient evidence for nonpolitical coverage even if it is balanced or neutral in tone. Emotional language alone does not establish direction. Under the Canadian lens, treating Liberal momentum as dominant or inevitable can be a weak left signal when the newsroom's wording creates that impression; the use of a party name or colour alone and reporting a verified poll lead carry no directional weight. Distinguish partisan advantage from policy ideology in your explanation. Apply the same standards to right-leaning framing. Consider which actor has agency, what metaphors imply, whose perspectives receive attention, and what is framed as assumed. Assess the article, never its outlet or author. Provide two distinct, article-specific sentences in explanation.assessment and explanation.reason.
 
-Include at most three exact, contiguous excerpts. Copy verbatim, preserving punctuation, whitespace and case. Analyze the headline independently and use an exact part of it if it suggests a meaningful direction, even weakly. Prioritize verified editorial wording from distinct paragraphs. Use source headline for the headline, narration for the journalist, and attributed for another person's words, including indirect attribution. Attributed statements carry low influence with supports none. A meaningful directional headline can yield a low-confidence headline-only lean. In each signal explain what the wording implies and why it favours a side under this lens. For Centre, identify affirmative editorial support and use supports centre.
+Include at most three exact, contiguous excerpts. Each excerpt should be one phrase or sentence of roughly 8 to 30 words, copied character for character from the article. Do not paraphrase, shorten with ellipses, or join separate sentences. Rate influence high only for wording that clearly frames the story for one side (loaded word choice, one-sided premise, selective emphasis), medium for a noticeable tilt, low for a faint one. Analyze the headline independently and use an exact part of it if it suggests a meaningful direction, even weakly. Prioritize verified editorial wording from distinct paragraphs. Use source headline for the headline, narration for the journalist, and attributed for another person's words, including indirect attribution. Attributed statements carry low influence with supports none. A meaningful directional headline can yield a low-confidence headline-only lean. In each signal explain what the wording implies and why it favours a side under this lens. For Centre, identify affirmative editorial support and use supports centre.
 
-Find up to three substantive disputable claims or editorial assumptions. Each quote must be a verbatim contiguous passage. Use kind framing for a loaded headline or body premise (for example, whether results in a handful of ridings justify describing a broad political wave). For each, offer the strongest fair competing interpretation and what could distinguish between the two. For empirical claims describe what evidence would resolve it. For value judgments name the trade-off. Omit established facts without a genuine dispute. No false balance. Do not add numbers, citations, or quotations in your explanations. Keep each field concise and return JSON using the required structure.`;
+Find up to three substantive disputable claims or editorial assumptions. Each quote must be a verbatim contiguous passage. Use kind framing for a loaded headline or body premise (for example, whether results in a handful of ridings justify describing a broad political wave). For each, offer the strongest fair competing interpretation and what could distinguish between the two. For empirical claims describe what evidence would resolve it. For value judgments name the trade-off. Omit established facts without a genuine dispute. No false balance. Do not add numbers, citations, or quotations in your explanations.
+
+In viewpoints.left and viewpoints.right, write two or three sentences each describing how a thoughtful commentator on the left and on the right (as understood under this lens) would frame or respond to this story: the strongest version of the argument they would make, what they would emphasize, and what they would say the article underplays. Write it as a fair steelman, never a caricature. Base it on the article's subject; do not invent facts, figures or quotations. For nonpolitical articles, say briefly that the topic has no clear partisan divide.
+
+Keep each field concise and return JSON using the required structure.`;
 
 export function configuredModel() {
   return process.env.OLLAMA_MODEL?.trim() || defaultModel;
@@ -176,7 +220,7 @@ export async function analyzeArticle(article: Article, lens: Lens, signal?:Abort
       method:"POST",redirect:"error",cache:"no-store",signal:deadline,
       headers:{"content-type":"application/json"},
       body:JSON.stringify({model,stream:false,format:z.toJSONSchema(modelSchema,{target:"draft-7"}),
-        options:{temperature:0,num_ctx:16384,num_predict:2800},
+        options:{temperature:0,num_ctx:16384,num_predict:3600},
         messages:[{role:"system",content:instructions+"\nPolitical lens: "+lens},
           {role:"user",content:JSON.stringify({headline:article.headline,body:article.body})}]}),
     });

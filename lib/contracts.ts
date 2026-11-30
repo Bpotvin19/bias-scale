@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export type Article = { headline:string|null; publisher:string|null; byline:string|null; date:string|null; body:string };
+export type Article = { headline:string|null; publisher:string|null; byline:string|null; date:string|null; body:string; truncated?:boolean };
 export const lensSchema = z.enum(["Canada","U.S."]);
 export type Lens = z.infer<typeof lensSchema>;
 export const directions = ["Left","Lean left","Centre","Lean right","Right"] as const;
@@ -19,8 +19,14 @@ export const modelSchema = z.strictObject({
   })).max(3),
   claims:z.array(z.strictObject({quote:z.string().min(8).max(600),counterargument:line,resolution:line,
     kind:z.enum(["empirical","value","framing","established"])})).max(3),
+  viewpoints:z.strictObject({left:z.string().trim().min(4).max(900),right:z.string().trim().min(4).max(900)}),
 });
-export type Assessment = z.infer<typeof modelSchema> & {
+// Ollama receives modelSchema (viewpoints required). Parsing tolerates a model that omits them.
+export const parsedSchema = modelSchema.extend({viewpoints:modelSchema.shape.viewpoints.optional()});
+export type Assessment = Omit<z.infer<typeof modelSchema>,"viewpoints"> & {
+  viewpoints?: {left:string|null; right:string|null};
+  /** -100 (left) to +100 (right); null when there is no directional evidence to place it. */
+  score?: number|null;
   confidence?: "Low"|"Moderate"|"High";
   scope?: "Headline only"|"Article";
 };

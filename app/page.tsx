@@ -4,9 +4,13 @@ import { directions, type Article, type Lens, type Result } from "../lib/contrac
 
 type Failure = {code?:string;message:string;model?:string;article?:Article};
 
-function Scale({verdict}:{verdict?:Result["assessment"]["verdict"]}) {
-  return <div className="scale" role="group" aria-label={verdict ? `Framing assessment: ${verdict}` : "Political framing scale"}>
+const signed = (score:number) => score>0 ? `+${score}` : score<0 ? `−${-score}` : "0";
+
+function Scale({verdict,score}:{verdict?:Result["assessment"]["verdict"];score?:number|null}) {
+  const placed = typeof score==="number";
+  return <div className={placed?"scale placed":"scale"} role="group" aria-label={verdict ? `Framing assessment: ${verdict}${placed?`, score ${signed(score)}`:""}` : "Political framing scale"}>
     <div className="track" aria-hidden="true" />
+    {placed && <span className="marker" aria-hidden="true" style={{left:`${(score+100)/2}%`}}/>}
     <ol>{directions.map(direction=><li key={direction} className={verdict===direction?"selected":""}
       aria-current={verdict===direction?"true":undefined}>{direction}</li>)}</ol>
   </div>;
@@ -18,6 +22,25 @@ function ArticlePanel({article}:{article:Article}) {
     {article.headline && <h3>{article.headline}</h3>}
     {article.body.split("\n").filter(Boolean).map((paragraph,index)=><p key={index}>{paragraph}</p>)}
   </details>;
+}
+
+function OtherSide({assessment}:{assessment:Result["assessment"]}) {
+  const views = assessment.viewpoints;
+  if (!views || (!views.left && !views.right)) return null;
+  const leansLeft = assessment.verdict==="Left" || assessment.verdict==="Lean left";
+  const leansRight = assessment.verdict==="Right" || assessment.verdict==="Lean right";
+  // Show the opposing side first when the article leans; otherwise both sides side by side.
+  const order: ("left"|"right")[] = leansLeft ? ["right","left"] : ["left","right"];
+  return <section className="result-section">
+    <h3>{leansLeft ? "The view from the right" : leansRight ? "The view from the left" : "How each side would read it"}</h3>
+    <p className="muted">{leansLeft||leansRight ? "The strongest case the other side would make, followed by the side the article leans toward." :
+      "The strongest case each side would make about this story."}</p>
+    <div className="viewpoints">{order.filter(side=>views[side]).map((side,index)=>
+      <div key={side} className={`viewpoint ${side}${(leansLeft||leansRight)&&index===0?" opposing":""}`}>
+        <p className="eyebrow">{side==="left"?"Left":"Right"}{(leansLeft||leansRight)&&index===0?" · opposing view":""}</p>
+        <p>{views[side]}</p>
+      </div>)}</div>
+  </section>;
 }
 
 function Results({result}:{result:Result}) {
@@ -32,11 +55,14 @@ function Results({result}:{result:Result}) {
     <div className="verdict">
       <div><h3 className="eyebrow">{assessment.scope==="Headline only"?"Headline framing":"Overall framing"}</h3>
         <p className="verdict-name">{assessment.verdict}</p>
+        {typeof assessment.score==="number" && <p className="score">Score <strong>{signed(assessment.score)}</strong> <span>(−100 left · +100 right)</span></p>}
         {assessment.confidence && <p className="rating-confidence">{assessment.confidence} confidence</p>}
       </div>
-      <Scale verdict={assessment.verdict}/>
+      <Scale verdict={assessment.verdict} score={assessment.score}/>
       <p>{assessment.explanation.assessment} {assessment.explanation.reason}</p>
+      {article.truncated && <p className="muted">This article is long, so only its first 24,000 characters were analyzed.</p>}
     </div>
+    <OtherSide assessment={assessment}/>
     <section className="result-section">
       <h3>What drove the assessment</h3>
       {assessment.excerpts.length ? <ul className="evidence">{assessment.excerpts.map(item=><li key={item.quote}>
@@ -156,7 +182,7 @@ export default function Home() {
               <p>Install <a href="https://ollama.com/download/mac" target="_blank" rel="noreferrer">Ollama for Mac</a> if needed, then open the app or run:</p>
               <pre>OLLAMA_NO_CLOUD=1 ollama serve</pre>
               <p>In a second terminal, download the configured model:</p>
-              <pre>ollama pull {/^[\w.:-]+$/.test(failure.model ?? "")?failure.model:"qwen2.5:3b"}</pre>
+              <pre>ollama pull {/^[\w.:-]+$/.test(failure.model ?? "")?failure.model:"qwen2.5:7b"}</pre>
             </div>}
           </div>}
           <div className="form-foot"><p role="status">{busy?"Reading and analyzing locally. The first run can take a minute.":"Article text stays on this Mac."}</p>
@@ -181,7 +207,7 @@ export default function Home() {
     {result ? <Results result={result}/> : <>
       {failure?.article && <ArticlePanel article={failure.article}/>}
       <section className="preview" aria-label="Framing scale preview">
-        <div><h2>Framing scale</h2><p>Mixed and insufficient evidence sit off the scale.</p></div>
+        <div><h2>Framing scale</h2><p>Scores run from −100 (left) to +100 (right). Insufficient evidence sits off the scale.</p></div>
         <Scale/>
       </section>
     </>}
