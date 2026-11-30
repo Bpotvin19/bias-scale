@@ -6,7 +6,6 @@ const config: NextConfig = {
   devIndicators:false,
   agentRules:false,
 
-  serverExternalPackages:["jsdom"],
   poweredByHeader:false,
   async headers() {
     return [{source:"/:path*",headers:[

@@ -1,6 +1,6 @@
 # Bias Scale
 
-Bias Scale is a local editorial research tool for article framing and counterarguments. It uses Next.js, Mozilla Readability and a locally installed Ollama model.
+Bias Scale is a local editorial research tool for article framing and counterarguments. It uses Next.js, Mozilla Readability (on linkedom) and a locally installed Ollama model.
 
 ## Run on macOS
 

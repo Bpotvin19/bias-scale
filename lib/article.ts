@@ -4,7 +4,7 @@ import { request as httpsRequest } from "node:https";
 import type { IncomingMessage } from "node:http";
 import ipaddr from "ipaddr.js";
 import { Readability } from "@mozilla/readability";
-import { JSDOM } from "jsdom";
+import { parseHTML } from "linkedom";
 import type { Article } from "./contracts.ts";
 
 export class ArticleError extends Error {}
@@ -147,10 +147,20 @@ function articleText(node: ParentNode) {
   return paragraphs.length ? paragraphs.join("\n\n") : clean(node.textContent ?? "");
 }
 
+/** Decode page bytes using the charset the page declares, defaulting to UTF-8. */
+function decode(html: Buffer | string) {
+  if (typeof html==="string") return html;
+  const head = html.subarray(0,4096).toString("latin1");
+  const label = /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(head)?.[1] ?? "utf-8";
+  try { return new TextDecoder(label).decode(html); } catch { return new TextDecoder("utf-8").decode(html); }
+}
+
+// linkedom instead of jsdom: jsdom's dependency chain fails to load in Netlify's function runtime.
 export function extractArticle(html: Buffer | string, url: string): Article {
-  const dom = new JSDOM(html,{url});
-  try {
-    const document = dom.window.document;
+  let source = decode(html);
+  if (!/<html[\s>]/i.test(source)) source = `<!doctype html><html><head></head><body>${source}</body></html>`;
+  const { document } = parseHTML(source) as unknown as { document: Document };
+  {
     const meta = (selector: string) => document.querySelector(selector)?.getAttribute("content")?.trim();
     const heading = document.querySelector("article h1, main h1")?.textContent?.trim();
     const pageTitle = heading || meta('meta[property="og:title"]');
@@ -240,7 +250,7 @@ export function extractArticle(html: Buffer | string, url: string): Article {
       date:date && !Number.isNaN(Date.parse(date)) ? date.slice(0,100) : null,
       body:checked.body,truncated:checked.truncated,
     };
-  } finally { dom.window.close(); }
+  }
 }
 
 export function pastedArticle(text: string, headline?: string): Article {
