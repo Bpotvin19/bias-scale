@@ -5,7 +5,7 @@ import { locate, mentions } from "./match.ts";
 // 3B models struggle with verbatim quoting and political nuance; 7B is the practical floor.
 export const defaultModel = "qwen2.5:7b";
 export class ModelError extends Error {
-  code: "offline"|"missing"|"model";
+  code: "offline"|"missing"|"model"|"config";
   constructor(code:ModelError["code"],message:string) { super(message); this.code=code; }
 }
 
@@ -175,8 +175,76 @@ In viewpoints.left and viewpoints.right, write two or three sentences each descr
 
 Keep each field concise and return JSON using the required structure.`;
 
+export const defaultClaudeModel = "claude-sonnet-5-5";
+/** Hosted deployments set ANTHROPIC_API_KEY; without it the app uses local Ollama. */
+export function usesClaude() {
+  return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+}
 export function configuredModel() {
-  return process.env.OLLAMA_MODEL?.trim() || defaultModel;
+  return usesClaude() ? (process.env.ANTHROPIC_MODEL?.trim() || defaultClaudeModel) :
+    (process.env.OLLAMA_MODEL?.trim() || defaultModel);
+}
+
+// The Claude API's structured outputs reject length and count limits, so strip them from the
+// schema we send and enforce them after the response arrives.
+const unsupported = new Set(["minLength","maxLength","minItems","maxItems","minimum","maximum","pattern","format","$schema"]);
+function claudeSchema(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(claudeSchema);
+  if (!value || typeof value!=="object") return value;
+  return Object.fromEntries(Object.entries(value).filter(([key])=>!unsupported.has(key))
+    .map(([key,item])=>[key,claudeSchema(item)]));
+}
+/** Fix the harmless ways a structured response can drift: enum casing, extra items, long strings. */
+function tidy(output: unknown): unknown {
+  if (!output || typeof output!=="object") return output;
+  const value = output as Record<string,any>;
+  const pick = <T extends string>(options: readonly T[], raw: unknown) =>
+    options.find(option=>option.toLowerCase()===String(raw).trim().toLowerCase()) ?? raw;
+  const clip = (text: unknown, max: number) => typeof text==="string" ? text.trim().slice(0,max) : text;
+  const verdicts = ["Left","Lean left","Centre","Lean right","Right","Mixed","Insufficient evidence"] as const;
+  if (value.explanation) value.explanation = {assessment:clip(value.explanation.assessment,700),reason:clip(value.explanation.reason,700)};
+  value.verdict = pick(verdicts,value.verdict);
+  if (Array.isArray(value.excerpts)) value.excerpts = value.excerpts.slice(0,3).map((item: Record<string,unknown>)=>({...item,
+    quote:clip(item.quote,500),speaker:clip(item.speaker,140),signal:clip(item.signal,700),
+    source:pick(["headline","narration","attributed"],item.source),supports:pick(["left","right","centre","none"],item.supports),
+    influence:pick(["low","medium","high"],item.influence)}));
+  if (Array.isArray(value.claims)) value.claims = value.claims.slice(0,3).map((item: Record<string,unknown>)=>({...item,
+    quote:clip(item.quote,600),counterargument:clip(item.counterargument,700),resolution:clip(item.resolution,700),
+    kind:pick(["empirical","value","framing","established"],item.kind)}));
+  if (value.viewpoints) value.viewpoints = {left:clip(value.viewpoints.left,900),right:clip(value.viewpoints.right,900)};
+  return value;
+}
+
+async function analyzeWithClaude(article: Article, lens: Lens, signal?: AbortSignal): Promise<Assessment> {
+  const model = configuredModel();
+  const deadline = signal ? AbortSignal.any([signal,AbortSignal.timeout(50_000)]) : AbortSignal.timeout(50_000);
+  let response: Response;
+  try {
+    response = await fetch("https://api.anthropic.com/v1/messages",{
+      method:"POST",redirect:"error",cache:"no-store",signal:deadline,
+      headers:{"content-type":"application/json","anthropic-version":"2023-06-01","x-api-key":process.env.ANTHROPIC_API_KEY!.trim()},
+      body:JSON.stringify({model,max_tokens:4000,
+        system:instructions+"\nPolitical lens: "+lens,
+        messages:[{role:"user",content:JSON.stringify({headline:article.headline,body:article.body})}],
+        output_config:{format:{type:"json_schema",schema:claudeSchema(z.toJSONSchema(modelSchema))}}}),
+    });
+  } catch {
+    throw new ModelError("model",deadline.aborted ? "The analysis took too long. Try again, or try a shorter article." :
+      "Bias Scale couldn’t reach the Claude API. Try again in a moment.");
+  }
+  if (response.status===401 || response.status===403) throw new ModelError("config","The server’s Claude API key was rejected. Check ANTHROPIC_API_KEY in the site settings.");
+  if (response.status===404) throw new ModelError("config",`The Claude model ${model} isn’t available to this API key. Check ANTHROPIC_MODEL.`);
+  if (response.status===429 || response.status===529) throw new ModelError("model","The Claude API is busy or rate-limited. Try again in a minute.");
+  if (!response.ok) throw new ModelError("model","The Claude API couldn’t complete the analysis. Try again.");
+  try {
+    const result = z.object({stop_reason:z.string().nullish(),content:z.array(z.object({type:z.string(),text:z.string().optional()}))}).parse(await response.json());
+    if (result.stop_reason==="refusal") throw new ModelError("model","The model declined to analyze this article.");
+    const text = result.content.find(block=>block.type==="text")?.text ?? "";
+    return validateAssessment(tidy(JSON.parse(text)),article,lens);
+  } catch (error) {
+    if (error instanceof ModelError) throw error;
+    throw new ModelError("model","The model returned an incomplete assessment. Try again.");
+  }
 }
 
 export function assessHeadlineOnly(article: Article, lens: Lens): Assessment | null {
@@ -191,6 +259,7 @@ export function assessHeadlineOnly(article: Article, lens: Lens): Assessment | n
 }
 
 export async function analyzeArticle(article: Article, lens: Lens, signal?:AbortSignal): Promise<Assessment> {
+  if (usesClaude()) return analyzeWithClaude(article,lens,signal);
   const model = configuredModel();
   const port = Number(process.env.OLLAMA_PORT ?? "11434");
   if (!/^[\w][\w.:-]{0,100}$/.test(model) || /(?:^|[-:])cloud(?:$|[-:])/i.test(model) ||

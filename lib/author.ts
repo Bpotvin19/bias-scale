@@ -33,19 +33,24 @@ export async function reviewAuthor(article: Article, urls: string[], lens: Lens,
       return {url:downloaded.url,article:extractArticle(downloaded.html,downloaded.url)};
     } catch { return null; }
   })) : [];
-  for (const item of prior) {
-    if (signal.aborted) break;
-    if (!item || identity(item.article.byline)!==identity(article.byline)) continue;
-    if (article.date && item.article.date && item.article.date.slice(0,10)>=article.date.slice(0,10)) continue;
+  const eligible = prior.filter((item): item is NonNullable<typeof item> => {
+    if (!item || identity(item.article.byline)!==identity(article.byline)) return false;
+    if (article.date && item.article.date && item.article.date.slice(0,10)>=article.date.slice(0,10)) return false;
     const body = item.article.body.replace(/\s+/g," ");
-    if (seen.has(body)) continue;
+    if (seen.has(body)) return false;
     seen.add(body);
+    return true;
+  });
+  // Run in parallel so the optional history stays within a hosted function's time limit.
+  const rated = await Promise.all(eligible.map(async item=>{
+    if (signal.aborted) return null;
     try {
       const assessment = await analyzeArticle(item.article,lens,signal);
-      if (assessment.scope!=="Article") continue;
-      samples.push({url:item.url,headline:item.article.headline,date:item.article.date,
-        verdict:assessment.verdict,reason:assessment.explanation.reason});
-    } catch { /* Keep the article result available if a historical sample fails. */ }
-  }
+      if (assessment.scope!=="Article") return null;
+      return {url:item.url,headline:item.article.headline,date:item.article.date,
+        verdict:assessment.verdict,reason:assessment.explanation.reason};
+    } catch { return null; /* Keep the article result available if a historical sample fails. */ }
+  }));
+  for (const sample of rated) if (sample) samples.push(sample);
   return {background,samples,pattern:writingPattern(samples),skipped:urls.length-samples.length};
 }

@@ -3,6 +3,8 @@ import { useState, type FormEvent } from "react";
 import { directions, type Article, type Lens, type Result } from "../lib/contracts.ts";
 
 type Failure = {code?:string;message:string;model?:string;article?:Article};
+// Set at build time on Netlify (netlify.toml). Local builds keep the on-device wording.
+const hosted = process.env.NEXT_PUBLIC_HOSTED==="1";
 
 const signed = (score:number) => score>0 ? `+${score}` : score<0 ? `−${-score}` : "0";
 
@@ -144,7 +146,7 @@ export default function Home() {
   return <main className="shell">
     <header className="masthead">
       <div className="wordmark"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M2 17h20M4 13V9m4 4V7m4 6V4m4 9V7m4 6V9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>Bias Scale</div>
-      <div className="local"><span aria-hidden="true"/>On-device analysis</div>
+      <div className="local"><span aria-hidden="true"/>{hosted?"Nothing is stored":"On-device analysis"}</div>
     </header>
     <section className="intro">
       <div className="hero">
@@ -178,14 +180,15 @@ export default function Home() {
           </details>
           {failure && <div className="alert" role="alert">
             <p>{failure.message}</p>
-            {["offline","missing"].includes(failure.code ?? "") && <div className="setup">
+            {!hosted && ["offline","missing"].includes(failure.code ?? "") && <div className="setup">
               <p>Install <a href="https://ollama.com/download/mac" target="_blank" rel="noreferrer">Ollama for Mac</a> if needed, then open the app or run:</p>
               <pre>OLLAMA_NO_CLOUD=1 ollama serve</pre>
               <p>In a second terminal, download the configured model:</p>
               <pre>ollama pull {/^[\w.:-]+$/.test(failure.model ?? "")?failure.model:"qwen2.5:7b"}</pre>
             </div>}
           </div>}
-          <div className="form-foot"><p role="status">{busy?"Reading and analyzing locally. The first run can take a minute.":"Article text stays on this Mac."}</p>
+          <div className="form-foot"><p role="status">{busy?(hosted?"Reading and analyzing. This takes 15 to 40 seconds.":"Reading and analyzing locally. The first run can take a minute."):
+              (hosted?"Articles are analyzed by Claude and never stored.":"Article text stays on this Mac.")}</p>
             <button className="text-button" type="button" aria-expanded={paste} aria-controls="manual-entry" onClick={()=>setPaste(!paste)}>Use article text</button>
           </div>
         </fieldset>

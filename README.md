@@ -35,6 +35,10 @@ Ratings cite the wording that supports the direction and indicate confidence. A 
 
 Expand **Compare the author’s earlier writing** to supply up to three earlier article URLs. The tool checks the byline, filters out duplicate text and articles with only headline-level evidence, and summarizes a pattern when at least two samples can be rated. This is a reading of the submitted sample. A small set of separately sourced author backgrounds is available in `lib/author.ts`. Public affiliations and writing history never feed into the current article’s score.
 
+## Hosted version (Netlify)
+
+When `ANTHROPIC_API_KEY` is set, the server uses the Claude API instead of Ollama (default model `claude-sonnet-5-5`; override with `ANTHROPIC_MODEL`, e.g. `claude-haiku-5-5` for faster, cheaper runs). `netlify.toml` builds the site with hosted wording. In Netlify, add `ANTHROPIC_API_KEY` under **Site configuration → Environment variables** and redeploy. The API only accepts same-origin browser requests, but the page itself is public: set a monthly spend limit in the Anthropic Console. In hosted mode, article text is sent to Anthropic for analysis; nothing is stored by the app.
+
 ## Limits and privacy
 
 The downloader validates each redirect, resolves and pins a public IP for each hop, rejects nonstandard ports, and limits HTML to 2 MB and 12 seconds. Article resources and scripts are not loaded. The extractor needs at least 350 characters and 65 words and analyzes up to 24,000 characters; longer articles are cut at a paragraph boundary and flagged in the result. When the visible page yields too little text, the extractor also checks the publisher’s article body fields. Detection of publisher access prompts and boilerplate is heuristic. The local model’s judgment can vary, especially for ambiguous or unfamiliar political framing. Exact excerpt matching protects against invented or paraphrased quotations. The model has no tools and treats the article as untrusted data. The app stores no article history and calls no cloud AI. Next.js telemetry is disabled in the run scripts.

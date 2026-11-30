@@ -231,3 +231,33 @@ test("indirect speech is treated as attributed, not as the journalist's voice",(
   assert.equal(output.excerpts[0].source,"attributed");
   assert.equal(output.verdict,"Insufficient evidence");
 });
+
+test("hosted mode calls the Claude API with structured output and tidies enum casing",async t=>{
+  process.env.ANTHROPIC_API_KEY="test-key";
+  t.after(()=>{ delete process.env.ANTHROPIC_API_KEY; });
+  t.mock.method(globalThis,"fetch",async (url:string,init?:RequestInit)=>{
+    assert.equal(url,"https://api.anthropic.com/v1/messages");
+    const request=JSON.parse(String(init?.body));
+    assert.equal(request.model,"claude-sonnet-5-5");
+    assert.equal(request.output_config.format.type,"json_schema");
+    assert.doesNotMatch(JSON.stringify(request.output_config.format.schema),/maxLength|minLength|maxItems/);
+    assert.match(request.system,/untrusted article data/);
+    const sloppy={...response,verdict:"lean right",excerpts:[{...response.excerpts[0],source:"Narration",supports:"Right",influence:"High"}]};
+    return Response.json({stop_reason:"end_turn",content:[{type:"text",text:JSON.stringify(sloppy)}]});
+  });
+  const result=await analyzeArticle(article,"Canada");
+  assert.equal(result.excerpts[0].source,"attributed");
+  assert.ok(result.viewpoints?.left);
+});
+
+test("hosted mode accepts same-origin HTTPS requests and still rejects other sites",async t=>{
+  process.env.ANTHROPIC_API_KEY="test-key";
+  t.after(()=>{ delete process.env.ANTHROPIC_API_KEY; });
+  t.mock.method(globalThis,"fetch",async()=>new Response("",{status:401}));
+  const hosted=(origin:string)=>POST(new Request("https://bias.example/api/analyze",{method:"POST",
+    headers:{host:"bias.example",origin,"content-type":"application/json"},body:JSON.stringify({text:articleText,lens:"Canada"})}));
+  const ok=await hosted("https://bias.example");
+  assert.equal(ok.status,503);
+  assert.equal((await ok.json()).code,"config");
+  assert.equal((await hosted("https://evil.example")).status,403);
+});
