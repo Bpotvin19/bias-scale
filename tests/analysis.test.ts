@@ -52,7 +52,7 @@ test("extracts body and metadata, excludes page furniture, refuses paywalls and 
   assert.ok(result.body.includes("Only our party takes the taxpayer seriously"));
   assert.doesNotMatch(result.body,/Menu|Related links|Commenter says/);
   assert.throws(()=>extractArticle(html+'<script type="application/ld+json">{"isAccessibleForFree":false}</script>',"https://example.com/story"),/paywalled/);
-  assert.throws(()=>extractArticle("<title>Headline</title><p>Short teaser.</p>","https://example.com/story"),/didn’t provide enough/);
+  assert.throws(()=>extractArticle("<title>Headline</title><p>Short teaser.</p>","https://example.com/story"),/couldn’t read the article text/);
 });
 
 test("recovers a publicly supplied article body when the HTML contains only a preview",()=>{
@@ -61,7 +61,7 @@ test("recovers a publicly supplied article body when the HTML contains only a pr
     <script type="application/ld+json">${JSON.stringify({ "@type":"WebPage", mainEntity:{ "@type":"NewsArticle", ...mainEntity }})}</script>`;
   const published = {articleBody:articleText,isAccessibleForFree:true};
   assert.equal(extractArticle(articlePage(published),"https://example.com/story").body,articleText);
-  assert.throws(()=>extractArticle(articlePage({description:articleText}),"https://example.com/story"),/didn’t provide enough/);
+  assert.throws(()=>extractArticle(articlePage({description:articleText}),"https://example.com/story"),/couldn’t read the article text/);
   assert.throws(()=>extractArticle(articlePage({...published,isAccessibleForFree:false}),"https://example.com/story"),/paywalled/);
   assert.throws(()=>extractArticle(articlePage(published,"Subscribe to continue reading."),"https://example.com/story"),/access prompt/);
 });
@@ -260,4 +260,34 @@ test("hosted mode accepts same-origin HTTPS requests and still rejects other sit
   assert.equal(ok.status,503);
   assert.equal((await ok.json()).code,"config");
   assert.equal((await hosted("https://evil.example")).status,403);
+});
+
+test("Arc XP pages (CTV News) are read from Fusion.globalContent when the HTML carries no paragraphs",()=>{
+  const paragraphs=articleText.split("\n\n");
+  const story={_id:"X",headlines:{basic:"Sharan Kaur: Conservatives spent a fortune"},credits:{by:[{name:"Sharan Kaur"}]},
+    display_date:"2026-11-29T15:00:00Z",content_elements:[
+      {type:"text",content:paragraphs[0].replace("transit plan","<a href=\"/x\">transit plan</a>")},
+      {type:"raw_html",content:"<ul><li><strong>Top headlines</strong></li></ul>"},
+      {type:"image",url:"https://example.com/a.jpg"},
+      {type:"text",content:paragraphs[1].replace("Only our party","Only our party").replace(/"/g,"&quot;")},
+      {type:"text",content:paragraphs[2]+" A string with a } brace and \\\"escaped quote\\\"."}]};
+  const related=Array.from({length:12},(_,i)=>`<article><h1>Related story ${i}</h1><a href="/r${i}">Read more</a></article>`).join("");
+  const html=`<!doctype html><html><head><meta property="og:title" content="${story.headlines.basic}">
+    <script type="application/ld+json">{"@type":"ReportageNewsArticle","isAccessibleForFree":true}</script></head>
+    <body><div id="fusion-app">${related}</div>
+    <script>window.Fusion=window.Fusion||{};Fusion.globalContent=${JSON.stringify(story)};Fusion.globalContentConfig={"source":"x"};</script></body></html>`;
+  const result=extractArticle(html,"https://www.ctvnews.ca/politics/article/sharan-kaur-conservatives-spent-a-fortune/");
+  assert.equal(result.headline,"Sharan Kaur: Conservatives spent a fortune");
+  assert.equal(result.byline,"Sharan Kaur");
+  assert.equal(result.date,"2026-11-29T15:00:00Z");
+  assert.equal(result.body.split("\n\n").length,3);
+  assert.ok(result.body.includes("“Only our party takes the taxpayer seriously,”"));
+  assert.ok(result.body.includes("council released the transit plan"));
+  assert.doesNotMatch(result.body,/Top headlines|Related story/);
+});
+
+test("other client-rendered sites fall back to article text in inline JSON",()=>{
+  const data={props:{pageProps:{story:{title:"Transit",body:articleText.split("\n\n").map(p=>`<p>${p}</p>`).join("")}}}};
+  const html=`<html><body><div id="__next"><h1>Transit</h1></div><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(data)}</script></body></html>`;
+  assert.equal(extractArticle(html,"https://example.com/story").body.split("\n\n").length,3);
 });

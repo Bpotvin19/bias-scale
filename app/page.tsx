@@ -134,6 +134,11 @@ export default function Home() {
         body:JSON.stringify(source==="text"?{text,headline,lens}:{url,lens,priorUrls})});
       if (!response.ok) {
         const error:Failure=await response.json();
+        // When a page can't be read, open the paste box so the user can still get an analysis.
+        if (source==="url" && error.code==="article" && /couldn’t read the article text|access prompt|preview|couldn’t extract|did not return|could not be reached|took too long/i.test(error.message)) {
+          error.message=`${error.message} You can paste the article text below instead.`;
+          setPaste(true);
+        }
         setFailure(error);
         return;
       }

@@ -138,6 +138,72 @@ function requireBody(body: string, shortMessage: string) {
   return {body:body.slice(0,cut > maxArticle*0.6 ? cut : maxArticle).trim(),truncated:true};
 }
 
+// ---- Article data embedded as JSON (JavaScript-rendered sites) ----
+
+/** Parse the JSON object that starts at `start`, scanning braces while respecting strings. */
+function jsonAt(text: string, start: number): unknown {
+  if (text[start] !== "{") return undefined;
+  let depth = 0, quoted = false, escaped = false;
+  for (let index = start; index < text.length; index++) {
+    const char = text[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') quoted = true;
+    else if (char === "{") depth++;
+    else if (char === "}" && --depth === 0) {
+      try { return JSON.parse(text.slice(start, index + 1)); } catch { return undefined; }
+    }
+  }
+  return undefined;
+}
+
+/** Turn an HTML fragment into plain text paragraphs. */
+function fragmentText(html: string) {
+  const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`) as unknown as { document: Document };
+  return articleText(document.body);
+}
+
+type Embedded = { body: string; headline?: string; byline?: string; date?: string };
+
+/** Arc XP (CTV News, Globe and Mail, Toronto Star and others) ships the story as Fusion.globalContent. */
+function arcArticle(source: string): Embedded | null {
+  const marker = source.search(/Fusion\.globalContent\s*=\s*\{/);
+  if (marker < 0) return null;
+  const story = jsonAt(source, source.indexOf("{", marker)) as Record<string, any> | undefined;
+  if (!story || !Array.isArray(story.content_elements)) return null;
+  const paragraphs = story.content_elements.flatMap((element: Record<string, any>) => {
+    if ((element.type === "text" || element.type === "header") && typeof element.content === "string") return [fragmentText(element.content)];
+    if (element.type === "list" && Array.isArray(element.items)) return element.items.map((item: any) => typeof item?.content === "string" ? fragmentText(item.content) : "");
+    if (element.type === "quote" && Array.isArray(element.content_elements)) return element.content_elements.map((item: any) => typeof item?.content === "string" ? fragmentText(item.content) : "");
+    return [];
+  }).filter(Boolean);
+  const byline = Array.isArray(story.credits?.by) ? story.credits.by.map((person: any) => person?.name).filter((name: unknown) => typeof name === "string").join(", ") : "";
+  return { body: paragraphs.join("\n\n"), headline: story.headlines?.basic, byline: byline || undefined, date: story.display_date ?? story.first_publish_date };
+}
+
+/** Last resort for other client-rendered sites (Next.js, Nuxt…): the longest article-like text in inline JSON. */
+function inlineJsonBody(scripts: string[]): string {
+  let best = "";
+  const visit = (value: unknown, key = "", depth = 0): void => {
+    if (depth > 40 || !value) return;
+    if (typeof value === "string") {
+      if (/^(?:articleBody|body|content|text|html)$/i.test(key) && value.length >= 350 && value.length > best.length) {
+        const text = /<\/?(?:p|div|br|h\d)\b/i.test(value) ? fragmentText(value) : clean(value);
+        if (text.split("\n\n").length >= 3 && hasEnoughText(text) && text.length > best.length) best = text;
+      }
+      return;
+    }
+    if (Array.isArray(value)) { value.forEach(item => visit(item, key, depth + 1)); return; }
+    if (typeof value === "object") for (const [name, item] of Object.entries(value)) visit(item, name, depth + 1);
+  };
+  for (const script of scripts) { try { visit(JSON.parse(script)); } catch { /* not JSON */ } }
+  return best;
+}
+
 const pageFurniture = 'nav, aside, footer, form, [hidden], [aria-hidden="true"], [role="navigation"], [role="complementary"], .comments, #comments, .related, .recommended, .advertisement, .ad-container';
 const bodyBlocks = "p, h2, h3, blockquote, li, pre";
 
@@ -219,9 +285,13 @@ export function extractArticle(html: Buffer | string, url: string): Article {
     // Metered publishers often mark articles as not free while still serving the full text.
     // Only refuse when the page is flagged AND the extracted body turns out to be short.
     const flaggedPaid = paywall || /^(false|0)$/i.test(free) || /^(false|0|metered|locked|paid|premium)$/i.test(tier);
+    const arc = arcArticle(source);
+    const arcBody = arc && hasEnoughText(arc.body) ? arc.body : "";
+    const inlineJson = Array.from(document.querySelectorAll('script[type="application/json"], script#__NEXT_DATA__'))
+      .map(script => script.textContent ?? "").filter(text => text.length > 400);
     document.querySelectorAll(`script, style, template, noscript, ${pageFurniture}`)
       .forEach(node => node.remove());
-    const date = structuredDate ?? meta('meta[property="article:published_time"]') ?? document.querySelector('article time[datetime]')?.getAttribute("datetime");
+    const date = structuredDate ?? (arc?.date || undefined) ?? meta('meta[property="article:published_time"]') ?? document.querySelector('article time[datetime]')?.getAttribute("datetime");
     const taggedBodies = Array.from(document.querySelectorAll('[itemprop~="articleBody"]'))
       .map(articleText).filter(hasEnoughText);
     const visibleText = document.body.textContent?.slice(0,3000) ?? "";
@@ -233,20 +303,21 @@ export function extractArticle(html: Buffer | string, url: string): Article {
       parsed = new Readability(document,{serializer:node => articleText(node as Element)}).parse();
     } catch { /* Very large or unusual pages: fall back to the other body sources below. */ }
     const readerBody = parsed?.content?.trim() ?? "";
-    if (/^(?:access denied|just a moment|verify you are human|security check)\b/i.test(heading ?? parsed?.title ?? "") ||
-        (readerBody.length < 1400 && /subscribe to (?:continue|read)|sign in to (?:continue|read)|enable javascript to continue|verify (?:that )?you are human/i.test(`${readerBody}\n${visibleText}`))) {
+    if (!arcBody && (/^(?:access denied|just a moment|verify you are human|security check)\b/i.test(heading ?? parsed?.title ?? "") ||
+        (readerBody.length < 1400 && /subscribe to (?:continue|read)|sign in to (?:continue|read)|enable javascript to continue|verify (?:that )?you are human/i.test(`${readerBody}\n${visibleText}`)))) {
       throw new ArticleError("The page appears to contain an access prompt or a preview.");
     }
-    // Keep a single source for excerpts and prefer the rendered article when it has enough text.
-    const body = hasEnoughText(readerBody) ? readerBody :
+    // Keep a single source for excerpts. A publisher's own embedded story data is canonical when present;
+    // otherwise prefer the rendered article, then structured and embedded fallbacks.
+    const body = arcBody || (hasEnoughText(readerBody) ? readerBody :
       (taggedBodies.length === 1 ? taggedBodies[0] : "") || clean(structuredBody) ||
-      (hasEnoughText(singleArticle) ? singleArticle : "");
+      (hasEnoughText(singleArticle) ? singleArticle : "") || inlineJsonBody(inlineJson));
     if (flaggedPaid && body.length < 2000) throw new ArticleError("The publisher marks this article as paywalled.");
-    const checked = requireBody(body,"This link didn’t provide enough article text to analyze. Check that it points directly to the full article.");
+    const checked = requireBody(body,"Bias Scale couldn’t read the article text from this page.");
     return {
-      headline:clean(heading || structuredTitle || parsed?.title || "").slice(0,500) || null,
+      headline:clean((arcBody && arc?.headline) || heading || structuredTitle || meta('meta[property="og:title"]') || parsed?.title || "").slice(0,500) || null,
       publisher:clean(names(structuredArticle?.publisher) || parsed?.siteName || new URL(url).hostname).slice(0,300),
-      byline:clean(names(structuredArticle?.author) || parsed?.byline || meta('meta[name="author"]') || "").slice(0,300) || null,
+      byline:clean(names(structuredArticle?.author) || (arcBody && arc?.byline) || parsed?.byline || meta('meta[name="author"]') || "").slice(0,300) || null,
       date:date && !Number.isNaN(Date.parse(date)) ? date.slice(0,100) : null,
       body:checked.body,truncated:checked.truncated,
     };
