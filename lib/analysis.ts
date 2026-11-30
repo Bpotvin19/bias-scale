@@ -41,6 +41,22 @@ function canadianWave(headline: string) {
 }
 
 type Excerpt = Assessment["excerpts"][number];
+
+function validateBrief(base: Assessment, L: number, R: number, raw: number, left: Excerpt[], right: Excerpt[], article: Article): Assessment | null {
+  const note = "Only the video's headline and on-page summary were available, not what is said in the video.";
+  if (L && R && Math.min(L,R)/Math.max(L,R) >= 0.5) {
+    return {...base,verdict:"Mixed",confidence:"Low",scope:"Summary only",score:Math.round(raw/2),
+      explanation:{assessment:"The headline and summary point in both directions.",reason:note}};
+  }
+  if (Math.abs(raw) >= 15) {
+    const side = raw<0 ? "left" : "right";
+    return {...base,verdict:side==="left"?"Lean left":"Lean right",confidence:"Low",scope:"Summary only",
+      score:Math.max(-50,Math.min(50,raw)),
+      explanation:{assessment:`The headline and summary tentatively lean ${side}. ${(side==="left"?left:right)[0].signal}`,reason:note}};
+  }
+  return {...base,verdict:"Insufficient evidence",confidence:"Low",scope:"Summary only",score:null,
+    explanation:{assessment:`The headline and summary of “${article.headline ?? "this video"}” don’t show a clear lean.`,reason:note}};
+}
 const weights = {narration:{low:1,medium:2,high:3},headline:{low:1,medium:1.5,high:2}} as const;
 /** Weight of one verified excerpt. Attributed speech and centre/none signals carry no direction. */
 function weight(item: Excerpt) {
@@ -120,6 +136,11 @@ export function validateAssessment(input: unknown, article: Article, lens?: Lens
   const centre = excerpts.find(item=>item.source==="narration" && item.supports==="centre");
   const explanationSafe = groundedProse(assessment.explanation.assessment) && groundedProse(assessment.explanation.reason);
   const base = {...assessment,excerpts,claims,viewpoints};
+  // Video pages supply only a headline and a short summary, so cap how strong a rating can get.
+  if (article.kind==="video") {
+    const capped = validateBrief(base,L,R,raw,left,right,article);
+    if (capped) return capped;
+  }
 
   if (L && R && Math.min(L,R)/Math.max(L,R) >= 0.5) {
     const bodyDirectional = excerpts.some(item=>item.source==="narration" && weight(item)>0);
@@ -225,7 +246,7 @@ async function analyzeWithClaude(article: Article, lens: Lens, signal?: AbortSig
       headers:{"content-type":"application/json","anthropic-version":"2023-06-01","x-api-key":process.env.ANTHROPIC_API_KEY!.trim()},
       body:JSON.stringify({model,max_tokens:4000,
         system:instructions+"\nPolitical lens: "+lens,
-        messages:[{role:"user",content:JSON.stringify({headline:article.headline,body:article.body})}],
+        messages:[{role:"user",content:JSON.stringify({headline:article.headline,body:article.body,...(article.kind==="video"?{source:"Video page: the body is only the short on-page summary of a video, not a transcript."}:{})})}],
         output_config:{format:{type:"json_schema",schema:claudeSchema(z.toJSONSchema(modelSchema))}}}),
     });
   } catch {
@@ -291,7 +312,7 @@ export async function analyzeArticle(article: Article, lens: Lens, signal?:Abort
       body:JSON.stringify({model,stream:false,format:z.toJSONSchema(modelSchema,{target:"draft-7"}),
         options:{temperature:0,num_ctx:16384,num_predict:3600},
         messages:[{role:"system",content:instructions+"\nPolitical lens: "+lens},
-          {role:"user",content:JSON.stringify({headline:article.headline,body:article.body})}]}),
+          {role:"user",content:JSON.stringify({headline:article.headline,body:article.body,...(article.kind==="video"?{source:"Video page: the body is only the short on-page summary of a video, not a transcript."}:{})})}]}),
     });
     if (response.status===404) throw new ModelError("missing",`Ollama could not load ${model}. Pull the local model again.`);
     if (!response.ok) throw new ModelError("model","Ollama couldn’t complete the analysis. Check its terminal output and try again.");

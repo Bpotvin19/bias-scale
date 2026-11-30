@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export type Article = { headline:string|null; publisher:string|null; byline:string|null; date:string|null; body:string; truncated?:boolean };
+export type Article = { headline:string|null; publisher:string|null; byline:string|null; date:string|null; body:string; truncated?:boolean; kind?:"article"|"video" };
 export const lensSchema = z.enum(["Canada","U.S."]);
 export type Lens = z.infer<typeof lensSchema>;
 export const directions = ["Left","Lean left","Centre","Lean right","Right"] as const;
@@ -28,7 +28,7 @@ export type Assessment = Omit<z.infer<typeof modelSchema>,"viewpoints"> & {
   /** -100 (left) to +100 (right); null when there is no directional evidence to place it. */
   score?: number|null;
   confidence?: "Low"|"Moderate"|"High";
-  scope?: "Headline only"|"Article";
+  scope?: "Headline only"|"Summary only"|"Article";
 };
 export type AuthorHistory = {
   background: {label:string; detail:string; url:string}[];

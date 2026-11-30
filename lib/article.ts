@@ -167,7 +167,7 @@ function fragmentText(html: string) {
   return articleText(document.body);
 }
 
-type Embedded = { body: string; headline?: string; byline?: string; date?: string };
+type Embedded = { body: string; headline?: string; byline?: string; date?: string; summary?: string; video?: boolean };
 
 /** Arc XP (CTV News, Globe and Mail, Toronto Star and others) ships the story as Fusion.globalContent. */
 function arcArticle(source: string): Embedded | null {
@@ -182,7 +182,9 @@ function arcArticle(source: string): Embedded | null {
     return [];
   }).filter(Boolean);
   const byline = Array.isArray(story.credits?.by) ? story.credits.by.map((person: any) => person?.name).filter((name: unknown) => typeof name === "string").join(", ") : "";
-  return { body: paragraphs.join("\n\n"), headline: story.headlines?.basic, byline: byline || undefined, date: story.display_date ?? story.first_publish_date };
+  const summary = [story.subheadlines?.basic, story.description?.basic].filter((text: unknown) => typeof text === "string" && text.trim()).join("\n\n");
+  return { body: paragraphs.join("\n\n"), headline: story.headlines?.basic, byline: byline || undefined,
+    date: story.display_date ?? story.first_publish_date, summary: summary ? clean(summary) : undefined, video: story.type === "video" };
 }
 
 /** Last resort for other client-rendered sites (Next.js, Nuxt…): the longest article-like text in inline JSON. */
@@ -313,6 +315,22 @@ export function extractArticle(html: Buffer | string, url: string): Article {
       (taggedBodies.length === 1 ? taggedBodies[0] : "") || clean(structuredBody) ||
       (hasEnoughText(singleArticle) ? singleArticle : "") || inlineJsonBody(inlineJson));
     if (flaggedPaid && body.length < 2000) throw new ArticleError("The publisher marks this article as paywalled.");
+    // Video pages have no article, only a headline and a short summary. Analyze those, clearly scoped,
+    // rather than refusing. (The video's spoken content isn't available as text.)
+    const ogType = meta('meta[property="og:type"]') ?? "";
+    const videoPage = Boolean(arc?.video) || /^video/i.test(ogType) || /\/videos?\//i.test(pageUrl.pathname);
+    if (videoPage && !hasEnoughText(body)) {
+      const summary = arc?.summary || meta('meta[property="og:description"]') || meta('meta[name="description"]') || "";
+      const title = clean(arc?.headline || meta('meta[property="og:title"]') || heading || parsed?.title || "");
+      if (title && clean(summary).length >= 40) {
+        return {headline:title.slice(0,500),
+          publisher:clean(names(structuredArticle?.publisher) || parsed?.siteName || pageUrl.hostname).slice(0,300),
+          byline:clean(arc?.byline || names(structuredArticle?.author) || "").slice(0,300) || null,
+          date:date && !Number.isNaN(Date.parse(date)) ? date.slice(0,100) : null,
+          body:clean(summary).slice(0,2000),kind:"video"};
+      }
+      throw new ArticleError("This is a video page with no article text or summary to analyze.");
+    }
     const checked = requireBody(body,"Bias Scale couldn’t read the article text from this page.");
     return {
       headline:clean((arcBody && arc?.headline) || heading || structuredTitle || meta('meta[property="og:title"]') || parsed?.title || "").slice(0,500) || null,

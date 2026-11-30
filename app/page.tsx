@@ -55,13 +55,14 @@ function Results({result}:{result:Result}) {
       {byline && <p className="metadata">{byline}</p>}
     </div>
     <div className="verdict">
-      <div><h3 className="eyebrow">{assessment.scope==="Headline only"?"Headline framing":"Overall framing"}</h3>
+      <div><h3 className="eyebrow">{assessment.scope==="Headline only"?"Headline framing":assessment.scope==="Summary only"?"Video summary framing":"Overall framing"}</h3>
         <p className="verdict-name">{assessment.verdict}</p>
         {typeof assessment.score==="number" && <p className="score">Score <strong>{signed(assessment.score)}</strong> <span>(−100 left · +100 right)</span></p>}
         {assessment.confidence && <p className="rating-confidence">{assessment.confidence} confidence</p>}
       </div>
       <Scale verdict={assessment.verdict} score={assessment.score}/>
       <p>{assessment.explanation.assessment} {assessment.explanation.reason}</p>
+      {article.kind==="video" && <p className="muted">This link is a video. Bias Scale analyzed its headline and short on-page summary only. To rate what is said in the video, paste a transcript with <strong>Use article text</strong>.</p>}
       {article.truncated && <p className="muted">This article is long, so only its first 24,000 characters were analyzed.</p>}
     </div>
     <OtherSide assessment={assessment}/>

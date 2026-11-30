@@ -291,3 +291,22 @@ test("other client-rendered sites fall back to article text in inline JSON",()=>
   const html=`<html><body><div id="__next"><h1>Transit</h1></div><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(data)}</script></body></html>`;
   assert.equal(extractArticle(html,"https://example.com/story").body.split("\n\n").length,3);
 });
+
+test("video pages are analyzed from their headline and summary, with capped strength",()=>{
+  const video={_id:"V",type:"video",headlines:{basic:"‘It’s like Soviet-style erasure’: Poilievre slams passport redesign"},
+    description:{basic:"Conservative Leader Pierre Poilievre says the new passport design erases Canadian history, while the government says the images were chosen to reflect the seasons."},
+    credits:{by:[]},content_elements:[],display_date:"2026-11-23T12:00:00Z"};
+  const html=`<html><head><meta property="og:type" content="video.other"></head><body><div id="fusion-app"></div>
+    <script>Fusion.globalContent=${JSON.stringify(video)};Fusion.globalContentConfig={};</script></body></html>`;
+  const result=extractArticle(html,"https://www.cp24.com/video/2026/11/23/its-like-soviet-style-erasure-poilievre/");
+  assert.equal(result.kind,"video");
+  assert.match(result.headline ?? "",/Soviet-style erasure/);
+  assert.match(result.body,/passport design/);
+  const strong={...response.excerpts[0],source:"narration" as const,quote:"the new passport design erases Canadian history",supports:"right" as const,influence:"high" as const,signal:"Adopts the critic's framing."};
+  const output=validateAssessment({...response,verdict:"Right",excerpts:[strong,{...strong,quote:"Poilievre slams passport redesign",source:"headline"}]},result);
+  assert.equal(output.scope,"Summary only");
+  assert.equal(output.verdict,"Lean right");
+  assert.equal(output.confidence,"Low");
+  assert.ok((output.score ?? 0)<=50);
+  assert.throws(()=>extractArticle(`<html><body><script>Fusion.globalContent=${JSON.stringify({...video,description:{basic:""}})};</script></body></html>`,"https://www.cp24.com/video/x/"),/video page/);
+});
